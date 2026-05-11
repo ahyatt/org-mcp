@@ -894,7 +894,10 @@ BODY is the code to execute with the buffer."
   `(let ((,buffer (find-file-noselect ,file)))
      (unwind-protect
          (progn ,@body)
-       (kill-buffer ,buffer))))
+       (when (buffer-live-p ,buffer)
+         (with-current-buffer ,buffer
+           (set-buffer-modified-p nil))
+         (kill-buffer ,buffer)))))
 
 ;; Helpers for testing org-get-todo-config MCP tool
 
@@ -1684,7 +1687,7 @@ EXTENSION can be a string like \".txt\" or nil for no extension."
          test-file resource-uri "TODO" "INVALID-STATE")))))
 
 (ert-deftest org-mcp-test-update-todo-state-with-open-buffer ()
-  "Test TODO state update works when file is open in another buffer."
+  "Test TODO state update edits buffer directly when file is open."
   (let ((test-content org-mcp-test--content-with-id-todo))
     (org-mcp-test--with-temp-org-files
         ((test-file test-content))
@@ -1693,42 +1696,81 @@ EXTENSION can be a string like \".txt\" or nil for no extension."
         ;; Open the file in a buffer
         (org-mcp-test--with-file-buffer buffer test-file
           ;; Update TODO state while buffer is open
-          (let ((resource-uri
-                 (format "org-headline://%s#Task%%20with%%20ID"
-                         test-file)))
-            (org-mcp-test--update-todo-state-and-check
-             resource-uri "TODO" "IN-PROGRESS"
-             test-file org-mcp-test--expected-task-with-id-in-progress-regex)
-            ;; Verify the buffer was also updated
+          (let* ((resource-uri
+                  (format "org-headline://%s#Task%%20with%%20ID"
+                          test-file))
+                 (params
+                  `((uri . ,resource-uri)
+                    (current_state . "TODO")
+                    (new_state . "IN-PROGRESS")))
+                 (result-text
+                  (mcp-server-lib-ert-call-tool
+                   "org-update-todo-state" params))
+                 (result (json-read-from-string result-text)))
+            (should (equal (alist-get 'success result) t))
+            (should (equal (alist-get 'new_state result)
+                           "IN-PROGRESS"))
+            (should (string-prefix-p "org-id://"
+                                     (alist-get 'uri result)))
+            ;; Verify the buffer was updated directly
             (with-current-buffer buffer
+              (should (buffer-modified-p))
               (goto-char (point-min))
               (should
                (re-search-forward "^\\* IN-PROGRESS Task with ID"
-                                  nil t)))))))))
+                                  nil t)))
+            ;; Verify the file on disk was NOT changed
+            (should
+             (string-match-p
+              "\\* TODO Task with ID"
+              (org-mcp-test--read-file test-file)))))))))
 
 (ert-deftest org-mcp-test-update-todo-state-with-modified-buffer ()
-  "Test TODO state update fails when buffer has unsaved changes."
+  "Test TODO state update succeeds via buffer when buffer has unsaved changes."
   (let ((test-content org-mcp-test--content-simple-todo))
     (org-mcp-test--with-temp-org-files
         ((test-file test-content))
-      ;; Open the file in a buffer and modify it elsewhere
-      (org-mcp-test--with-file-buffer buffer test-file
-        ;; Make a modification at an unrelated location
-        (with-current-buffer buffer
-          (goto-char (point-max))
-          (insert "\n* TODO Another Task\nAdded in buffer.")
-          ;; Buffer is now modified but not saved
-          (should (buffer-modified-p)))
-
-        ;; Try to update while buffer has unsaved changes
-        (let ((resource-uri
-               (format "org-headline://%s#Original%%20Task"
-                       test-file)))
-          (org-mcp-test--call-update-todo-state-expecting-error
-           test-file resource-uri "TODO" "IN-PROGRESS")
-          ;; Verify buffer still has unsaved changes
+      (let ((org-todo-keywords
+             '((sequence "TODO" "IN-PROGRESS" "|" "DONE"))))
+        ;; Open the file in a buffer and modify it
+        (org-mcp-test--with-file-buffer buffer test-file
           (with-current-buffer buffer
-            (should (buffer-modified-p))))))))
+            (goto-char (point-max))
+            (insert "\n* TODO Another Task\nAdded in buffer.")
+            (should (buffer-modified-p)))
+
+          ;; Update TODO state - should succeed via buffer editing
+          (let* ((resource-uri
+                  (format "org-headline://%s#Original%%20Task"
+                          test-file))
+                 (params
+                  `((uri . ,resource-uri)
+                    (current_state . "TODO")
+                    (new_state . "IN-PROGRESS")))
+                 (result-text
+                  (mcp-server-lib-ert-call-tool
+                   "org-update-todo-state" params))
+                 (result (json-read-from-string result-text)))
+            (should (equal (alist-get 'success result) t))
+            (should (equal (alist-get 'new_state result)
+                           "IN-PROGRESS"))
+            ;; Verify the buffer was updated directly
+            (with-current-buffer buffer
+              (should (buffer-modified-p))
+              (goto-char (point-min))
+              (should
+               (re-search-forward
+                "^\\* IN-PROGRESS Original Task" nil t))
+              ;; Verify our earlier modification is still there
+              (should
+               (re-search-forward
+                "^\\* TODO Another Task" nil t)))
+            ;; Verify the file on disk was NOT changed
+            ;; (buffer left dirty)
+            (should
+             (string-match-p
+              "\\* TODO Original Task"
+              (org-mcp-test--read-file test-file)))))))))
 
 (ert-deftest org-mcp-test-update-todo-state-nonexistent-id ()
   "Test TODO state update fails for non-existent UUID."

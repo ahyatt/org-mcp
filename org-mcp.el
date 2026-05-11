@@ -112,11 +112,27 @@ denied access."
 
 ;; Helpers
 
+(defun org-mcp--find-file-buffer (file-path)
+  "Find an existing buffer visiting FILE-PATH.
+Returns the buffer if found, nil otherwise."
+  (let ((truename (file-truename file-path)))
+    (cl-find-if
+     (lambda (buf)
+       (when-let* ((buf-file (buffer-file-name buf)))
+         (string= (file-truename buf-file) truename)))
+     (buffer-list))))
+
 (defun org-mcp--read-file (file-path)
-  "Read and return the contents of FILE-PATH."
-  (with-temp-buffer
-    (insert-file-contents file-path)
-    (buffer-string)))
+  "Read and return the contents of FILE-PATH.
+If a buffer is visiting the file, read from the buffer instead."
+  (if-let* ((buf (org-mcp--find-file-buffer file-path)))
+      (with-current-buffer buf
+        (save-restriction
+          (widen)
+          (buffer-substring-no-properties (point-min) (point-max))))
+    (with-temp-buffer
+      (insert-file-contents file-path)
+      (buffer-string))))
 
 (defun org-mcp--paths-equal-p (path1 path2)
   "Return t if PATH1 and PATH2 refer to the same file.
@@ -133,97 +149,125 @@ Returns the expanded path if found, nil if not in the allowed list."
                 :test #'org-mcp--paths-equal-p)))
     (expand-file-name found)))
 
-(defun org-mcp--refresh-file-buffers (file-path)
+(defun org-mcp--refresh-file-buffers (file-path &optional exclude-buf)
   "Refresh all buffers visiting FILE-PATH.
-Preserves narrowing state across the refresh operation."
+Preserves narrowing state across the refresh operation.
+When EXCLUDE-BUF is non-nil, skip that buffer."
   (dolist (buf (buffer-list))
-    (with-current-buffer buf
-      (when-let* ((buf-file (buffer-file-name)))
-        (when (string= buf-file file-path)
-          (let ((was-narrowed (buffer-narrowed-p))
-                (narrow-start nil)
-                (narrow-end nil))
-            ;; Save narrowing markers if narrowed
-            (when was-narrowed
-              (setq narrow-start (point-min-marker))
-              (setq narrow-end (point-max-marker)))
-            (condition-case err
-                (unwind-protect
-                    (progn
-                      (revert-buffer t t t)
-                      ;; Check if buffer was modified by hooks
-                      (when (buffer-modified-p)
-                        (org-mcp--tool-validation-error
-                         "Buffer for file %s was modified during \
+    (unless (eq buf exclude-buf)
+      (with-current-buffer buf
+        (when-let* ((buf-file (buffer-file-name)))
+          (when (string= buf-file file-path)
+            (let ((was-narrowed (buffer-narrowed-p))
+                  (narrow-start nil)
+                  (narrow-end nil))
+              ;; Save narrowing markers if narrowed
+              (when was-narrowed
+                (setq narrow-start (point-min-marker))
+                (setq narrow-end (point-max-marker)))
+              (condition-case err
+                  (unwind-protect
+                      (progn
+                        (revert-buffer t t t)
+                        ;; Check if buffer was modified by hooks
+                        (when (buffer-modified-p)
+                          (org-mcp--tool-validation-error
+                           "Buffer for file %s was modified during \
 refresh.  Check your `after-revert-hook' for functions that modify \
 the buffer"
-                         file-path)))
-                  ;; Restore narrowing even if revert fails
-                  (when was-narrowed
-                    (narrow-to-region narrow-start narrow-end)))
-              (error
-               (org-mcp--tool-validation-error
-                "Failed to refresh buffer for file %s: %s. \
+                           file-path)))
+                    ;; Restore narrowing even if revert fails
+                    (when was-narrowed
+                      (narrow-to-region narrow-start narrow-end)))
+                (error
+                 (org-mcp--tool-validation-error
+                  "Failed to refresh buffer for file %s: %s. \
 Check your Emacs hooks (`before-revert-hook', \
 `after-revert-hook', `revert-buffer-function')"
-                file-path (error-message-string err))))))))))
+                  file-path (error-message-string err)))))))))))
 
-(defun org-mcp--complete-and-save (file-path response-alist)
+(defun org-mcp--complete-and-save
+    (file-path response-alist &optional buffer-mode)
   "Create ID if needed, save FILE-PATH, return JSON.
 Creates or gets an Org ID for the current headline and returns it.
 FILE-PATH is the path to save the buffer contents to.
-RESPONSE-ALIST is an alist of response fields."
+RESPONSE-ALIST is an alist of response fields.
+When BUFFER-MODE is non-nil, the current buffer is a live file
+buffer and will be left modified without saving to disk."
   (let ((id (org-id-get-create)))
-    (write-region (point-min) (point-max) file-path)
-    (org-mcp--refresh-file-buffers file-path)
+    (unless buffer-mode
+      (write-region (point-min) (point-max) file-path)
+      (org-mcp--refresh-file-buffers file-path (current-buffer)))
     (json-encode
      (append
       `((success . t))
       response-alist
       `((uri . ,(concat org-mcp--uri-id-prefix id)))))))
 
-(defun org-mcp--fail-if-modified (file-path operation)
-  "Check if FILE-PATH has unsaved change in any buffer.
-OPERATION is a string describing the operation for error messages."
-  (dolist (buf (buffer-list))
-    (with-current-buffer buf
-      (when (and (buffer-file-name)
-                 (string= (buffer-file-name) file-path)
-                 (buffer-modified-p))
-        (org-mcp--tool-validation-error
-         "Cannot %s: file has unsaved changes in buffer"
-         operation)))))
 
 (defmacro org-mcp--with-org-file (file-path &rest body)
-  "Execute BODY in a temp Org buffer with file at FILE-PATH."
+  "Execute BODY in an Org buffer with file at FILE-PATH.
+If a buffer is already visiting FILE-PATH, execute BODY in that
+buffer with widening and saving excursion.  Otherwise use a temp
+buffer.  BODY should not modify the buffer; use
+`org-mcp--modify-and-save' for modifications."
   (declare (indent 1) (debug (form body)))
-  `(with-temp-buffer
-     (insert-file-contents ,file-path)
-     (org-mode)
-     (goto-char (point-min))
-     ,@body))
+  (let ((buf-var (make-symbol "existing-buf"))
+        (fp-var (make-symbol "file-path")))
+    `(let* ((,fp-var ,file-path)
+            (,buf-var (org-mcp--find-file-buffer ,fp-var)))
+       (if ,buf-var
+           (with-current-buffer ,buf-var
+             (save-excursion
+               (save-restriction
+                 (widen)
+                 (goto-char (point-min))
+                 ,@body)))
+         (with-temp-buffer
+           (insert-file-contents ,fp-var)
+           (org-mode)
+           (goto-char (point-min))
+           ,@body)))))
 
 (defmacro org-mcp--modify-and-save
-    (file-path operation response-alist &rest body)
+    (file-path _operation response-alist &rest body)
   "Execute BODY to modify Org file at FILE-PATH, then save result.
-First validates that FILE-PATH has no unsaved changes (using
-OPERATION for error messages).  Then executes BODY in a temp buffer
-set up for the Org file.  After BODY executes, creates an Org ID if
-needed, saves the buffer, refreshes any visiting buffers, and
-returns the result of `org-mcp--complete-and-save' with FILE-PATH
-and RESPONSE-ALIST.
-BODY can access FILE-PATH, OPERATION, and RESPONSE-ALIST as
-variables."
+If a buffer is visiting FILE-PATH, execute BODY directly in that
+buffer (leaving it modified for the user to save).  Otherwise use a
+temp buffer and write the result to disk.
+_OPERATION is unused.
+After BODY executes, creates an Org ID if needed and returns the
+result of `org-mcp--complete-and-save' with FILE-PATH and
+RESPONSE-ALIST."
   (declare (indent 3) (debug (form form form body)))
-  `(progn
-     (org-mcp--fail-if-modified ,file-path ,operation)
-     (with-temp-buffer
-       (set-visited-file-name ,file-path t)
-       (insert-file-contents ,file-path)
-       (org-mode)
-       (goto-char (point-min))
-       ,@body
-       (org-mcp--complete-and-save ,file-path ,response-alist))))
+  (let ((buf-var (make-symbol "existing-buf"))
+        (fp-var (make-symbol "file-path")))
+    `(let* ((,fp-var ,file-path)
+            (,buf-var (org-mcp--find-file-buffer ,fp-var)))
+       (if ,buf-var
+           ;; Buffer path: edit live buffer directly
+           (with-current-buffer ,buf-var
+             (save-excursion
+               (save-restriction
+                 (widen)
+                 (goto-char (point-min))
+                 ,@body
+                 (org-mcp--complete-and-save
+                  ,fp-var ,response-alist t))))
+         ;; File path: use temp buffer and write to disk
+         (with-temp-buffer
+           (set-visited-file-name ,fp-var t)
+           (insert-file-contents ,fp-var)
+           (org-mode)
+           (goto-char (point-min))
+           ,@body
+           (prog1
+               (org-mcp--complete-and-save
+                ,fp-var ,response-alist nil)
+             ;; Clear visited-file so with-temp-buffer's
+             ;; kill-buffer doesn't prompt about saving
+             (set-visited-file-name nil)
+             (set-buffer-modified-p nil)))))))
 
 (defun org-mcp--find-allowed-file-with-id (id)
   "Find an allowed file containing the Org ID.
